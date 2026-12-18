@@ -1,0 +1,147 @@
+name: Build Atlas MIUI OEM 4.14.190 kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Variant name"
+        type: string
+        default: "AtlasMIUIBase"
+      apply_oc:
+        description: "Apply Atlas OC patches (OEM 4.14.190 files in atlas_miui/)"
+        type: boolean
+        default: false
+      oc_control:
+        description: "Also merge atlas_miui/atlas_oc_control.config"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout workflow/config repo
+        uses: actions/checkout@v4
+        with:
+          path: atlas
+
+      - name: Clone Xiaomi OEM mojito-r-oss source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch mojito-r-oss --single-branch https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
+          git -C kernel rev-parse HEAD
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev zip python3 rsync ccache
+
+      - name: Cache Eva GCC
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            gcc64
+            gcc32
+          key: eva-gcc-mojito-atlas-v1
+
+      - name: Fetch Eva GCC
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-all-errors -o gcc64.tar.gz \
+            https://github.com/cyberknight777/gcc-arm64/archive/refs/heads/master.tar.gz
+          curl -fL --retry 5 --retry-all-errors -o gcc32.tar.gz \
+            https://github.com/cyberknight777/gcc-arm/archive/refs/heads/master.tar.gz
+          tar xzf gcc64.tar.gz && mv gcc-arm64-master gcc64
+          tar xzf gcc32.tar.gz && mv gcc-arm-master gcc32
+          rm -f gcc64.tar.gz gcc32.tar.gz
+          ./gcc64/bin/aarch64-elf-gcc --version | head -1
+          ./gcc64/bin/aarch64-elf-ld.lld --version | head -1
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          cp atlas/atlas_miui/atlas_miui_defconfig kernel/arch/arm64/configs/atlas_miui_defconfig
+          cd kernel
+          make O=out ARCH=arm64 atlas_miui_defconfig
+          if [ "${{ inputs.apply_oc }}" = 'true' ]; then
+            cp ../atlas/atlas_miui/clk-cpu-osm.c drivers/clk/qcom/clk-cpu-osm.c
+            cp ../atlas/atlas_miui/gpucc-sm6150.c drivers/clk/qcom/gpucc-sm6150.c
+            cp ../atlas/atlas_miui/adreno.c drivers/gpu/msm/adreno.c
+          fi
+          if [ "${{ inputs.oc_control }}" = 'true' ]; then
+            cp ../atlas/atlas_miui/atlas_oc_control.config arch/arm64/configs/atlas_oc_control.config
+            scripts/kconfig/merge_config.sh -m -O out out/.config arch/arm64/configs/atlas_oc_control.config
+          fi
+          make O=out ARCH=arm64 olddefconfig
+          echo "=== key config ==="
+          grep -E '^(CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_MODULE_FORCE_LOAD|CONFIG_HZ=|CONFIG_MEMCG=|CONFIG_ZRAM=|CONFIG_CRYPTO_DEV_QCOM_ICE=|CONFIG_EXT4_ENCRYPTION=|CONFIG_F2FS_FS_ENCRYPTION=|CONFIG_FS_ENCRYPTION=|CONFIG_FS_ENCRYPTION_INLINE_CRYPT=|CONFIG_IKCONFIG|CONFIG_DEBUG_INFO=|CONFIG_ARM64_PAN=|CONFIG_ARM64_UAO=)' out/.config
+
+      - name: Build Image
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/gcc32/bin:$PWD/gcc64/bin:$PATH"
+          cd kernel
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CROSS_COMPILE=aarch64-elf- \
+            CROSS_COMPILE_ARM32=arm-eabi- \
+            LD="$PWD/../gcc64/bin/aarch64-elf-ld.lld" \
+            AR=llvm-ar NM=llvm-nm OBJDUMP=llvm-objdump \
+            OBJCOPY=llvm-objcopy STRIP=llvm-strip \
+            HOSTAR=llvm-ar HOSTCC=gcc CC=aarch64-elf-gcc \
+            HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon -Wno-error" \
+            HOSTCXXFLAGS="-O2 -fcommon -Wno-error" \
+            Image
+
+      - name: Verify build
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/gcc64/bin:$PATH"
+          V="${{ inputs.variant }}"
+          cd kernel
+          REL="$(cat out/include/config/kernel.release)"
+          echo "release: $REL"
+          test "$REL" = "4.14.190-perf-gcfbf768af191" || { echo "::error::unexpected kernel release $REL"; exit 1; }
+          strings out/vmlinux | grep -m1 'Linux version 4.14'
+          ls -l out/arch/arm64/boot/Image
+          sha256sum out/arch/arm64/boot/Image
+          python3 - <<'EOF'
+          import struct, hashlib
+          p='out/arch/arm64/boot/Image'
+          d=open(p,'rb').read()
+          magic=d[56:60]
+          text_offset, image_size, flags = struct.unpack_from('<QQQ', d, 8)
+          print('Image size', len(d), 'sha256', hashlib.sha256(d).hexdigest())
+          print('magic', magic, 'text_offset', hex(text_offset), 'image_size', hex(image_size), 'flags', hex(flags))
+          assert magic == b'ARMd', 'bad ARM64 Image magic'
+          assert text_offset == 0x80000, 'unexpected text_offset'
+          assert len(d) == image_size, 'Image length != image_size'
+          assert len(d) < 48*1024*1024, 'Image unexpectedly large'
+          EOF
+          cp out/.config "../config_${V}.txt"
+          cp out/Module.symvers "../Module_${V}.symvers"
+          cp out/System.map "../System_${V}.map"
+          cp out/include/config/kernel.release "../kernel.release_${V}.txt"
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          V="${{ inputs.variant }}"
+          cp "kernel/out/arch/arm64/boot/Image" "Image_${V}"
+          ls -l Image_* config_* Module_* System_* kernel.release_*
+          sha256sum "Image_${V}"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AtlasMIUI-${{ inputs.variant }}-${{ github.run_id }}
+          path: |
+            Image_${{ inputs.variant }}
+            config_${{ inputs.variant }}.txt
+            Module_${{ inputs.variant }}.symvers
+            System_${{ inputs.variant }}.map
+            kernel.release_${{ inputs.variant }}.txt
+          if-no-files-found: error

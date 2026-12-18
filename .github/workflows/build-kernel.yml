@@ -7,8 +7,6 @@ on:
         description: "Build with SukiSU-Ultra + SUSFS"
         type: boolean
         default: true
-  push:
-    branches: [ mojito-sukisu-susfs ]
   pull_request:
     branches: [ mojito-sukisu-susfs ]
 
