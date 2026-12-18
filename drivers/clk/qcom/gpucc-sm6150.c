@@ -233,6 +233,7 @@ static const struct freq_tbl ftbl_gpu_cc_gx_gfx3d_clk_src[] = {
 	F(745000000, P_CRC_DIV_PLL0_OUT_AUX2, 1, 0, 0),
 	F(845000000, P_CRC_DIV_PLL0_OUT_AUX2, 1, 0, 0),
 	F(895000000, P_CRC_DIV_PLL0_OUT_AUX2, 1, 0, 0),
+	F(950000000, P_CRC_DIV_PLL0_OUT_AUX2, 1, 0, 0),
 	{ }
 };
 
@@ -271,7 +272,7 @@ static struct clk_rcg2 gpu_cc_gx_gfx3d_clk_src = {
 			[VDD_NOMINAL] = 700000000,
 			[VDD_NOMINAL_L1] = 745000000,
 			[VDD_HIGH] = 845000000,
-			[VDD_HIGH_L1] = 895000000},
+			[VDD_HIGH_L1] = 950000000},
 	},
 };
 

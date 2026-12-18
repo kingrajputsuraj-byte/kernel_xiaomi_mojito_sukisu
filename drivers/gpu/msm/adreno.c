@@ -982,6 +982,12 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 			level->bus_max = level->bus_freq;
 	}
 
+	/* Atlas OC: raise the top GPU powerlevel from 895 MHz to 950 MHz */
+	if (pwr->num_pwrlevels > 0 && pwr->pwrlevels[0].gpu_freq == 895000000) {
+		pwr->pwrlevels[0].gpu_freq = 950000000;
+		pr_info("ATLAS_OC: GPU top pwrlevel 895000000 -> 950000000 Hz\n");
+	}
+
 	return 0;
 }
 

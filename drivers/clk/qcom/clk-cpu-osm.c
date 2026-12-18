@@ -32,6 +32,7 @@
 #include <linux/sched.h>
 #include <linux/cpufreq.h>
 #include <linux/slab.h>
+#include <linux/delay.h>
 #include <dt-bindings/clock/qcom,cpucc-sm8150.h>
 
 #include "common.h"
@@ -52,6 +53,19 @@
 #define FREQ_REG			0x110
 #define VOLT_REG			0x114
 #define CORE_DCVS_CTRL			0xbc
+
+/* Atlas OC: OSM PLL registers live at the start of the cluster OSM block */
+#define OSM_PLL_MODE			0x00
+#define OSM_PLL_L_VAL			0x04
+#define OSM_PLL_UPDATE			BIT(22)
+
+/* Atlas OC: only the top fused LUT entry is replaced (19.2 MHz * lval) */
+#define ATLAS_OC_LITTLE_STOCK_HZ	1708800000UL
+#define ATLAS_OC_LITTLE_OC_HZ		1804800000UL
+#define ATLAS_OC_LITTLE_LVAL		94
+#define ATLAS_OC_BIG_STOCK_HZ		2208000000UL
+#define ATLAS_OC_BIG_OC_HZ		2304000000UL
+#define ATLAS_OC_BIG_LVAL		120
 
 #define DCVS_PERF_STATE_DESIRED_REG_0	0x920
 #define DCVS_PERF_STATE_DESIRED_REG(n) \
@@ -592,14 +606,55 @@ osm_set_index(struct clk_osm *c, unsigned int index, unsigned int num)
 	clk_osm_mb(c);
 }
 
+static void atlas_oc_program_pll(struct clk_osm *c, unsigned int lval)
+{
+	u32 mode;
+
+	writel_relaxed(lval, c->vbase + OSM_PLL_L_VAL);
+	mode = readl_relaxed(c->vbase + OSM_PLL_MODE);
+	writel_relaxed(mode | OSM_PLL_UPDATE, c->vbase + OSM_PLL_MODE);
+	udelay(10);
+	writel_relaxed(mode & ~OSM_PLL_UPDATE, c->vbase + OSM_PLL_MODE);
+	clk_osm_mb(c);
+}
+
 static int
 osm_cpufreq_target_index(struct cpufreq_policy *policy, unsigned int index)
 {
 	struct clk_osm *c = policy->driver_data;
+	unsigned int freq = policy->freq_table[index].frequency;
 
 	osm_set_index(c, index, c->core_num);
-	arch_set_freq_scale(policy->related_cpus,
-			    policy->freq_table[index].frequency,
+
+	/*
+	 * The OSM programs the fused LUT entry first; then override its PLL.
+	 * The per-CPU clk has no cluster_num, so match on the unique OC rate.
+	 */
+	if (freq == ATLAS_OC_LITTLE_OC_HZ) {
+		static bool logged_little;
+
+		atlas_oc_program_pll(c, ATLAS_OC_LITTLE_LVAL);
+		if (!logged_little) {
+			logged_little = true;
+			pr_info("ATLAS_OC: little PLL lval=%u freq=%u KHz rb_lval=%u rb_mode=%x\n",
+				ATLAS_OC_LITTLE_LVAL, freq,
+				readl_relaxed(c->vbase + OSM_PLL_L_VAL),
+				readl_relaxed(c->vbase + OSM_PLL_MODE));
+		}
+	} else if (freq == ATLAS_OC_BIG_OC_HZ) {
+		static bool logged_big;
+
+		atlas_oc_program_pll(c, ATLAS_OC_BIG_LVAL);
+		if (!logged_big) {
+			logged_big = true;
+			pr_info("ATLAS_OC: big PLL lval=%u freq=%u KHz rb_lval=%u rb_mode=%x\n",
+				ATLAS_OC_BIG_LVAL, freq,
+				readl_relaxed(c->vbase + OSM_PLL_L_VAL),
+				readl_relaxed(c->vbase + OSM_PLL_MODE));
+		}
+	}
+
+	arch_set_freq_scale(policy->related_cpus, freq,
 			    policy->cpuinfo.max_freq);
 	return 0;
 }
@@ -734,6 +789,25 @@ static int osm_cpufreq_cpu_init(struct cpufreq_policy *policy)
 		}
 	}
 	table[i].frequency = CPUFREQ_TABLE_END;
+
+	/* Atlas OC: advertise the overclocked top entry to cpufreq */
+	if (parent->cluster_num == 1 || parent->cluster_num == 2) {
+		u32 stock_khz = parent->cluster_num == 1 ?
+			ATLAS_OC_LITTLE_STOCK_HZ / 1000 : ATLAS_OC_BIG_STOCK_HZ / 1000;
+		u32 oc_khz = parent->cluster_num == 1 ?
+			ATLAS_OC_LITTLE_OC_HZ / 1000 : ATLAS_OC_BIG_OC_HZ / 1000;
+		int k;
+
+		for (k = (int)i - 1; k >= 0; k--) {
+			if (table[k].driver_data == stock_khz) {
+				table[k].frequency = oc_khz;
+				table[k].driver_data = oc_khz;
+				pr_info("ATLAS_OC: cluster %u cpufreq entry %d -> %u KHz\n",
+					parent->cluster_num, k, oc_khz);
+				break;
+			}
+		}
+	}
 
 	ret = cpufreq_table_validate_and_show(policy, table);
 	if (ret) {
@@ -1005,6 +1079,29 @@ static int clk_osm_read_lut(struct platform_device *pdev, struct clk_osm *c)
 				c->osm_table[i].frequency ==
 				c->osm_table[i - 1].frequency)
 			j = i;
+	}
+
+	/* Atlas OC: dump the fused LUT and raise the top entry */
+	for (i = 0; i < j; i++)
+		pr_info("ATLAS_OC: cluster=%u idx=%02u freq=%lu Hz volt=%u mV vcorner=%u\n",
+			c->cluster_num, i, c->osm_table[i].frequency,
+			c->osm_table[i].open_loop_volt,
+			c->osm_table[i].virtual_corner);
+
+	if (j > 0) {
+		if (c->cluster_num == 1 &&
+		    c->osm_table[j - 1].frequency == ATLAS_OC_LITTLE_STOCK_HZ) {
+			c->osm_table[j - 1].frequency = ATLAS_OC_LITTLE_OC_HZ;
+			pr_info("ATLAS_OC: cluster 1 top %lu -> %lu Hz (lval %u)\n",
+				ATLAS_OC_LITTLE_STOCK_HZ, ATLAS_OC_LITTLE_OC_HZ,
+				ATLAS_OC_LITTLE_LVAL);
+		} else if (c->cluster_num == 2 &&
+			   c->osm_table[j - 1].frequency == ATLAS_OC_BIG_STOCK_HZ) {
+			c->osm_table[j - 1].frequency = ATLAS_OC_BIG_OC_HZ;
+			pr_info("ATLAS_OC: cluster 2 top %lu -> %lu Hz (lval %u)\n",
+				ATLAS_OC_BIG_STOCK_HZ, ATLAS_OC_BIG_OC_HZ,
+				ATLAS_OC_BIG_LVAL);
+		}
 	}
 
 	osm_clks_init[c->cluster_num].rate_max = devm_kcalloc(&pdev->dev,
