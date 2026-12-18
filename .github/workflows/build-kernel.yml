@@ -7,14 +7,22 @@ on:
         description: "Build with SukiSU-Ultra + SUSFS"
         type: boolean
         default: true
+      control:
+        description: "Merge atlas_control.config (debugfs, kprobes, unsigned modules)"
+        type: boolean
+        default: false
+      defconfig:
+        description: "Kernel defconfig"
+        type: string
+        default: "neternels_defconfig"
   push:
     branches: [ mojito-sukisu-susfs ]
   pull_request:
     branches: [ mojito-sukisu-susfs ]
 
 env:
-  DEFCONFIG: neternels_defconfig
   KSU_FRAGMENT: arch/arm64/configs/ksu_susfs.config
+  CONTROL_FRAGMENT: arch/arm64/configs/atlas_control.config
   # Match the stock PixelOS/NetErnels build so /proc/version does not stand out.
   KBUILD_BUILD_USER: cyberknight777
   KBUILD_BUILD_HOST: build-host
@@ -87,12 +95,18 @@ jobs:
       - name: Configure
         run: |
           set -euo pipefail
+          DEFCONFIG="${{ github.event.inputs.defconfig || 'neternels_defconfig' }}"
+          echo "using defconfig: $DEFCONFIG"
           make O=out ARCH=arm64 "$DEFCONFIG"
           if [ "${{ github.event_name }}" != 'workflow_dispatch' ] || [ "${{ inputs.ksu }}" = 'true' ]; then
             scripts/kconfig/merge_config.sh -m -O out out/.config "$KSU_FRAGMENT"
             make O=out ARCH=arm64 olddefconfig
           fi
-          grep -E '^(CONFIG_KSU|CONFIG_LOCALVERSION|CONFIG_QCA_CLD_WLAN)' out/.config
+          if [ "${{ github.event_name }}" = 'workflow_dispatch' ] && [ "${{ inputs.control }}" = 'true' ]; then
+            scripts/kconfig/merge_config.sh -m -O out out/.config "$CONTROL_FRAGMENT"
+            make O=out ARCH=arm64 olddefconfig
+          fi
+          grep -E '^(CONFIG_KSU|CONFIG_LOCALVERSION|CONFIG_QCA_CLD_WLAN|CONFIG_DEBUG_FS|CONFIG_KPROBES|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE)' out/.config
 
       - name: Build Image
         run: |
@@ -164,7 +178,7 @@ jobs:
           chmod 755 ak3/tools/busybox ak3/tools/arm/busybox
           file ak3/tools/busybox ak3/tools/arm/busybox || true
           cp out/arch/arm64/boot/Image ak3/Image
-          NAME="NetErnels-SukiSU-SUSFS-$(cat out/include/config/kernel.release)-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)"
+          NAME="NetErnels-$(cat out/include/config/kernel.release)-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)"
           (cd ak3 && zip -r9 "../${NAME}.zip" ./*)
           echo "ZIP_NAME=${NAME}" >> "$GITHUB_ENV"
 
