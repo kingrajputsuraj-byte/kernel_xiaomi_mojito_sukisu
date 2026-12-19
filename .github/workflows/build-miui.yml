@@ -1,0 +1,205 @@
+name: Build Atlas MIUI OEM 4.14.190 kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Variant name"
+        type: string
+        default: "AtlasMIUIBase"
+      apply_oc:
+        description: "Apply Atlas OC patches (OEM 4.14.190 files in atlas_miui/)"
+        type: boolean
+        default: false
+      oc_control:
+        description: "Also merge atlas_miui/atlas_oc_control.config"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout workflow/config repo
+        uses: actions/checkout@v4
+        with:
+          path: atlas
+
+      - name: Clone Xiaomi OEM mojito-r-oss source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch mojito-r-oss --single-branch https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
+          git -C kernel rev-parse HEAD
+          df -h /
+
+      - name: Patch OEM source (MODVERSIONS/LLD link fix)
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          import re
+          p = 'kernel/drivers/platform/msm/gsi/gsi.c'
+          s = open(p, encoding='utf-8').read()
+          repl = ('/* Atlas MIUI: export dropped for the MODVERSIONS/LLD rebuild: genksyms cannot\n'
+                  ' * version the \"union/struct __packed\" gsi scratch types, and no stock vendor\n'
+                  ' * module imports any gsi symbol (all gsi/ipa users here are built-in). */')
+          s2, n = re.subn(r'^EXPORT_SYMBOL(?:_GPL|_GPL_FUTURE|_UNUSED)?\s*\([^\n]*\);\s*$',
+                          repl, s, flags=re.M)
+          assert n == 49, f'expected 49 gsi exports, replaced {n}'
+          assert 'EXPORT_SYMBOL' not in s2, 'gsi exports remain'
+          open(p, 'w', encoding='utf-8').write(s2)
+          print('dropped all gsi.c exports:', n)
+          EOF
+          grep -c 'EXPORT_SYMBOL' kernel/drivers/platform/msm/gsi/gsi.c || true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev zip python3 rsync ccache openssl
+
+      - name: Cache AOSP Clang 10
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: clang
+          key: aosp-clang-r377782c-v1
+
+      - name: Fetch AOSP Clang 10
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-all-errors -o clang.tar.gz \
+            'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r377782c.tar.gz'
+          rm -rf clang clang_tmp && mkdir clang_tmp
+          tar xzf clang.tar.gz -C clang_tmp
+          rm -f clang.tar.gz
+          if [ -x clang_tmp/bin/clang ]; then
+            mv clang_tmp clang
+          elif [ -x clang_tmp/clang-r377782c/bin/clang ]; then
+            mv clang_tmp/clang-r377782c clang && rm -rf clang_tmp
+          else
+            echo "unexpected clang archive layout"; find clang_tmp -maxdepth 3 | head -40; exit 1
+          fi
+          mkdir -p compat
+          ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 compat/libtinfo.so.5 || true
+          echo "LD_LIBRARY_PATH=$PWD/compat:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          export LD_LIBRARY_PATH="$PWD/compat:${LD_LIBRARY_PATH:-}"
+          ldd clang/bin/clang | grep 'not found' || true
+          clang/bin/clang --version | head -3
+          clang/bin/ld.lld --version | head -1
+
+      - name: Cache AOSP GCC 4.9 binutils
+        id: gcc49-cache
+        uses: actions/cache@v4
+        with:
+          path: gcc49
+          key: aosp-gcc49-aarch64-linux-android-v2
+
+      - name: Fetch AOSP GCC 4.9 binutils
+        if: steps.gcc49-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-all-errors -o gcc49.tar.gz \
+            'https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/tags/android-11.0.0_r48.tar.gz'
+          rm -rf gcc49 gcc49_tmp && mkdir gcc49_tmp
+          tar xzf gcc49.tar.gz -C gcc49_tmp
+          rm -f gcc49.tar.gz
+          if [ -x gcc49_tmp/bin/aarch64-linux-android-elfedit ]; then
+            mv gcc49_tmp gcc49
+          elif [ -x gcc49_tmp/aarch64-linux-android-4.9/bin/aarch64-linux-android-elfedit ]; then
+            mv gcc49_tmp/aarch64-linux-android-4.9 gcc49 && rm -rf gcc49_tmp
+          else
+            echo "unexpected gcc49 archive layout"; find gcc49_tmp -maxdepth 3 | head -40; exit 1
+          fi
+          gcc49/bin/aarch64-linux-android-ld --version | head -1
+          gcc49/bin/aarch64-linux-android-elfedit --version | head -1 || true
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang/bin:$PWD/gcc49/bin:$PATH"
+          cp atlas/atlas_miui/atlas_miui_defconfig kernel/arch/arm64/configs/atlas_miui_defconfig
+          cd kernel
+          # Pin exact kernel release: scripts/setlocalversion appends "+" to a non-tag
+          # git checkout when LOCALVERSION_AUTO is off; an existing .scmversion is
+          # emitted verbatim (empty here), so release stays 4.14.190-perf-gcfbf768af191.
+          : > .scmversion
+          make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- atlas_miui_defconfig
+          if [ "${{ inputs.apply_oc }}" = 'true' ]; then
+            cp ../atlas/atlas_miui/clk-cpu-osm.c drivers/clk/qcom/clk-cpu-osm.c
+            cp ../atlas/atlas_miui/gpucc-sm6150.c drivers/clk/qcom/gpucc-sm6150.c
+            cp ../atlas/atlas_miui/adreno.c drivers/gpu/msm/adreno.c
+          fi
+          if [ "${{ inputs.oc_control }}" = 'true' ]; then
+            cp ../atlas/atlas_miui/atlas_oc_control.config arch/arm64/configs/atlas_oc_control.config
+            scripts/kconfig/merge_config.sh -m -O out out/.config arch/arm64/configs/atlas_oc_control.config
+          fi
+          make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- olddefconfig
+          echo "=== key config ==="
+          grep -E '^(CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_MODULE_FORCE_LOAD|CONFIG_HZ=|CONFIG_MEMCG=|CONFIG_ZRAM=|CONFIG_CRYPTO_DEV_QCOM_ICE=|CONFIG_EXT4_ENCRYPTION=|CONFIG_F2FS_FS_ENCRYPTION=|CONFIG_FS_ENCRYPTION=|CONFIG_FS_ENCRYPTION_INLINE_CRYPT=|CONFIG_IKCONFIG|CONFIG_DEBUG_INFO=|CONFIG_ARM64_PAN=|CONFIG_ARM64_UAO=)' out/.config
+
+      - name: Build Image
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang/bin:$PWD/gcc49/bin:$PATH"
+          cd kernel
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            HOSTAR=ar HOSTCC=gcc HOSTCXX=g++ \
+            HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon -Wno-error" \
+            HOSTCXXFLAGS="-O2 -fcommon -Wno-error" \
+            Image
+
+      - name: Verify build
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang/bin:$PWD/gcc49/bin:$PATH"
+          V="${{ inputs.variant }}"
+          cd kernel
+          REL="$(cat out/include/config/kernel.release)"
+          echo "release: $REL"
+          test "$REL" = "4.14.190-perf-gcfbf768af191" || { echo "::error::unexpected kernel release $REL"; exit 1; }
+          strings out/vmlinux | grep -m1 'Linux version 4.14'
+          ls -l out/arch/arm64/boot/Image
+          sha256sum out/arch/arm64/boot/Image
+          python3 - <<'EOF'
+          import struct, hashlib
+          p='out/arch/arm64/boot/Image'
+          d=open(p,'rb').read()
+          magic=d[56:60]
+          text_offset, image_size, flags = struct.unpack_from('<QQQ', d, 8)
+          print('Image size', len(d), 'sha256', hashlib.sha256(d).hexdigest())
+          print('magic', magic, 'text_offset', hex(text_offset), 'image_size', hex(image_size), 'flags', hex(flags))
+          assert magic == b'ARMd', 'bad ARM64 Image magic'
+          assert text_offset == 0x80000, 'unexpected text_offset'
+          assert len(d) <= image_size, 'Image file larger than header image_size'
+          assert image_size - len(d) < 16*1024*1024, 'Image BSS gap unexpectedly large'
+          assert len(d) < 48*1024*1024, 'Image unexpectedly large'
+          EOF
+          cp out/.config "../config_${V}.txt"
+          cp out/Module.symvers "../Module_${V}.symvers"
+          cp out/System.map "../System_${V}.map"
+          cp out/include/config/kernel.release "../kernel.release_${V}.txt"
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          V="${{ inputs.variant }}"
+          cp "kernel/out/arch/arm64/boot/Image" "Image_${V}"
+          ls -l Image_* config_* Module_* System_* kernel.release_*
+          sha256sum "Image_${V}"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AtlasMIUI-${{ inputs.variant }}-${{ github.run_id }}
+          path: |
+            Image_${{ inputs.variant }}
+            config_${{ inputs.variant }}.txt
+            Module_${{ inputs.variant }}.symvers
+            System_${{ inputs.variant }}.map
+            kernel.release_${{ inputs.variant }}.txt
+          if-no-files-found: error
